@@ -1,0 +1,54 @@
+# Hy会议
+
+在 Apple 芯片 Mac 上录音、转写中文会议，按发言人查看逐字稿。点击时间戳可回听原声，重叠发言会提示复核。发言人字母和手动标注的姓名只对当场会议生效。
+
+- **现场会议**　点击「开始录音」，可暂停、继续，点击「结束并转写」保存录音并生成逐字稿。
+- **线上会议**　点击「选择录音或视频」导入腾讯会议等软件生成的本地文件。内置录音只采集麦克风，戴耳机时可能录不到对方声音。
+- **会后复盘**　可在转写前指定人数。完成后用「标注姓名」替换发言人编号，另存署名逐字稿。
+
+## 在本机构建
+
+需要 macOS 14 或更新版本、Apple 芯片、Swift 6.2 或更新版本的开发工具、Python 3.12 和 FFmpeg。应用会查找 `~/.local/bin/ffmpeg`、`/opt/homebrew/bin/ffmpeg`、`/usr/local/bin/ffmpeg` 及进程的 PATH。
+
+在项目根目录执行下列命令。首次构建和下载模型需要联网。
+
+```sh
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r 程序/requirements.lock
+./build.sh
+```
+
+### 准备模型
+
+以下命令只下载模型到本机。请先阅读各模型的许可和使用条件。已有对应文件时可直接放到相同目录，保留文件名及子目录结构。
+
+```sh
+.venv/bin/hf download Qwen/Qwen3-ASR-1.7B --local-dir models/Qwen3-ASR-1.7B
+.venv/bin/hf download Qwen/Qwen3-ForcedAligner-0.6B --local-dir models/Qwen3-ForcedAligner-0.6B
+.venv/bin/hf download FluidInference/speaker-diarization-coreml \
+  --revision 7eab74f3463c736418d0eb10296261ae581146c9 \
+  --local-dir models/community-1 \
+  --include 'Segmentation.mlmodelc/*' 'FBank.mlmodelc/*' 'Embedding.mlmodelc/*' \
+  'PldaRho.mlmodelc/*' 'plda-parameters.json' 'LICENSE' 'NOTICE.md' 'PROVENANCE.md'
+open ./Hy会议.app
+```
+
+构建脚本会编译 SwiftUI 应用和基于 FluidAudio 的说话人分析工具。请将应用保留在项目根目录，与 `程序`、`.venv` 和 `models` 同级。如需从桌面启动，可在访达中创建替身。首次录音需允许使用麦克风。
+
+## 数据与隐私
+
+模型就绪后可以离线转写。录音前请告知参会者并取得同意。
+
+| 本地目录 | 内容 |
+| --- | --- |
+| 本机录音 | 麦克风录制的音频 |
+| 会议记录 | 回听音频、原文、逐字稿、姓名映射、时间戳及包含原始文件路径的会议数据 |
+| models | 语音识别、时间对齐及说话人分析模型 |
+
+这些数据默认不纳入版本控制。`.gitignore` 仅放行列出的源码、构建文件、图标、说明和依赖许可。请勿强制添加会议资料，或将本地工作目录整体打包分享。需要备份时请单独妥善保管录音与会议记录。
+
+## 主要依赖
+
+- [FluidAudio](https://github.com/FluidInference/FluidAudio) 和 [Community-1 Core ML](https://huggingface.co/FluidInference/speaker-diarization-coreml) 用于区分发言人。
+- [Qwen3-ASR](https://huggingface.co/Qwen/Qwen3-ASR-1.7B) 和 [Qwen3-ForcedAligner](https://huggingface.co/Qwen/Qwen3-ForcedAligner-0.6B) 通过 MLX 在本机执行识别和时间对齐。
+- 相关第三方许可见 [程序/许可证](程序/许可证)。模型权重及 FFmpeg 需另行安装。

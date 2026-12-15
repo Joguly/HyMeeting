@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh-Hans</string>
+	<key>CFBundleDisplayName</key>
+	<string>Hy会议</string>
+	<key>CFBundleExecutable</key>
+	<string>MeetingTranscriber</string>
+	<key>CFBundleIconFile</key>
+	<string>Meeting.icns</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.joguly.hymeeting</string>
+	<key>CFBundleName</key>
+	<string>Hy会议</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.1</string>
+	<key>CFBundleVersion</key>
+	<string>4</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>读取你选中的腾讯会议录音，在本机生成逐字稿。</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>在你点击开始录音后，用麦克风录制这场会议，保存在本机并在结束后转写。</string>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+</dict>
+</plist>

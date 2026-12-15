@@ -1,0 +1,22 @@
+# Only reviewed application sources and build inputs belong here.
+# Recordings, transcripts, speaker labels, model weights, logs, caches,
+# local settings, build products and new files are ignored by default.
+*
+!/.gitignore
+!/README.md
+!/build.sh
+!/Package.swift
+!/Package.resolved
+!/Diarization/
+!/Diarization/main.swift
+!/Resources/
+!/Resources/Info.plist
+!/Resources/Meeting.icns
+!/程序/
+!/程序/MeetingApp.swift
+!/程序/meeting.py
+!/程序/requirements.lock
+!/程序/许可证/
+!/程序/许可证/FluidAudio.txt
+!/程序/许可证/fastcluster-LICENSE.md
+!/程序/许可证/vbx-LICENSE.md
