@@ -30,6 +30,7 @@ func timecode(_ time: Double) -> String {
 @MainActor
 final class Library: NSObject, ObservableObject, @preconcurrency AVAudioRecorderDelegate {
     @Published var folders = [URL]()
+    @Published private var titles = [URL: String]()
     @Published var current: URL?
     @Published var meeting: Meeting?
     @Published var names = [String: String]()
@@ -187,14 +188,71 @@ final class Library: NSObject, ObservableObject, @preconcurrency AVAudioRecorder
         interrupted(error?.localizedDescription ?? "音频编码失败。")
     }
 
+    // Keep the storage key used by meeting.py for repeat imports. Only the display title changes.
+    private func isRecord(_ folder: URL) -> Bool {
+        let url = URL(fileURLWithPath: folder.path, isDirectory: true)
+        guard url.standardizedFileURL.deletingLastPathComponent().path == archive.standardizedFileURL.path,
+              let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              values.isDirectory == true, values.isSymbolicLink == false else { return false }
+        let metadata = url.appendingPathComponent("会议.json")
+        return (try? metadata.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+    }
+
+    func title(for folder: URL) -> String {
+        if let title = titles[folder] { return title }
+        if folder == current, let meeting { return meeting.title }
+        let parts = folder.lastPathComponent.components(separatedBy: " · ")
+        return parts.count >= 3 ? parts.dropLast(2).joined(separator: " · ") : folder.lastPathComponent
+    }
+
     func refresh() {
         let files = (try? FileManager.default.contentsOfDirectory(
             at: archive, includingPropertiesForKeys: [.creationDateKey], options: .skipsHiddenFiles)) ?? []
         func created(_ url: URL) -> Date {
             (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
         }
-        folders = files.filter { FileManager.default.fileExists(atPath: $0.appendingPathComponent("会议.json").path) }
-            .sorted { created($0) > created($1) }
+        folders = files.filter(isRecord).sorted { created($0) > created($1) }
+        titles = folders.reduce(into: [:]) { result, folder in
+            let file = folder.appendingPathComponent("标题.txt")
+            if let title = try? String(contentsOf: file, encoding: .utf8), !title.isEmpty {
+                result[folder] = title
+            }
+        }
+    }
+
+    var canManageRecords: Bool { !busy && !capturing }
+
+    private func validateRecord(_ folder: URL) throws {
+        guard canManageRecords else { throw RecordError.busy }
+        guard folders.contains(folder), isRecord(folder) else { throw RecordError.missing }
+    }
+
+    func rename(_ folder: URL, to proposed: String) throws {
+        try validateRecord(folder)
+        let title = proposed.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { throw RecordError.empty }
+        try title.write(to: folder.appendingPathComponent("标题.txt"), atomically: true, encoding: .utf8)
+        titles[folder] = title
+    }
+
+    func moveToTrash(_ folder: URL) {
+        do {
+            try validateRecord(folder)
+            let selected = current == folder
+            let index = folders.firstIndex(of: folder) ?? 0
+            if selected { stop() }
+            try FileManager.default.trashItem(at: folder, resultingItemURL: nil)
+            folders.removeAll { $0 == folder }
+            titles[folder] = nil
+            if selected {
+                player = nil
+                current = nil
+                meeting = nil
+                names = [:]
+                draft = [:]
+                if !folders.isEmpty { select(folders[min(index, folders.count - 1)]) }
+            }
+        } catch { self.error = "未能移到废纸篓。\(error.localizedDescription)" }
     }
 
     func select(_ folder: URL) {
@@ -314,7 +372,7 @@ final class Library: NSObject, ObservableObject, @preconcurrency AVAudioRecorder
                     process.waitUntilExit()
                     if process.terminationStatus == 0, let folder {
                         refresh()
-                        select(folder)
+                        select(folders.first { $0.path == folder.path } ?? folder)
                     } else {
                         failures.append(file.lastPathComponent + "　" + (detail.isEmpty ? "转写中断" : detail))
                     }
@@ -417,6 +475,98 @@ extension View {
     }
 }
 
+enum RecordError: LocalizedError {
+    case busy, missing, empty
+    var errorDescription: String? {
+        switch self {
+        case .busy: return "请等录音或转写结束后再试。"
+        case .missing: return "找不到这份会议记录，请检查会议记录文件夹。"
+        case .empty: return "会议名称不能为空。"
+        }
+    }
+}
+
+// Use the property wrapper with Command Line Tools SDKs that lack the SwiftUI State macro.
+typealias ViewState<Value> = SwiftUI.State<Value>
+
+struct RenameRecordView: View {
+    @ObservedObject var library: Library
+    let folder: URL
+    @ViewState var title: String
+    @ViewState private var failure = ""
+    @FocusState private var focused: Bool
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("重命名会议记录").font(.title2.bold())
+            TextField("会议名称", text: $title)
+                .textFieldStyle(.roundedBorder).focused($focused)
+            if !failure.isEmpty { Text(failure).foregroundStyle(.red) }
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("保存") {
+                    do {
+                        try library.rename(folder, to: title)
+                        dismiss()
+                    } catch { failure = error.localizedDescription }
+                }.keyboardShortcut(.defaultAction)
+                    .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }.padding(24).frame(width: 400)
+            .onAppear { focused = true }
+    }
+}
+
+struct RecordRow: View {
+    @ObservedObject var library: Library
+    let folder: URL
+    @ViewState private var renaming = false
+    @ViewState private var confirmingDeletion = false
+
+    @ViewBuilder private var actions: some View {
+        Button("重命名…", systemImage: "pencil") { renaming = true }
+            .disabled(!library.canManageRecords)
+        Button("删除…", systemImage: "trash", role: .destructive) { confirmingDeletion = true }
+            .disabled(!library.canManageRecords)
+    }
+
+    var body: some View {
+        let title = library.title(for: folder)
+        let parts = folder.lastPathComponent.components(separatedBy: " · ")
+        HStack(spacing: 4) {
+            Button { library.select(folder) } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).lineLimit(2).multilineTextAlignment(.leading)
+                    if parts.count >= 3 {
+                        Text(parts[parts.count - 2]).font(.caption).foregroundStyle(.secondary)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 9).padding(.leading, 9).contentShape(Rectangle())
+            }.buttonStyle(.plain).help(title)
+            Menu { actions } label: {
+                Image(systemName: "ellipsis.circle").font(.title3)
+            }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .disabled(!library.canManageRecords)
+                .accessibilityLabel("管理会议记录：\(title)").help("重命名或删除会议记录")
+                .padding(.trailing, 8)
+        }
+        .background(folder == library.current ? Color.accentColor.opacity(0.15) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 8))
+        .contextMenu { actions }
+        .sheet(isPresented: $renaming) {
+            RenameRecordView(library: library, folder: folder, title: title)
+        }
+        .alert("删除「\(title)」？", isPresented: $confirmingDeletion) {
+            Button("取消", role: .cancel) {}
+            Button("移到废纸篓", role: .destructive) { library.moveToTrash(folder) }
+        } message: {
+            Text("整份记录（含逐字稿、姓名标注和回听音频）将移到废纸篓。原始录音或视频会保留。")
+        }
+    }
+}
+
 struct Workspace: View {
     @ObservedObject var library: Library
     var body: some View {
@@ -433,15 +583,7 @@ struct Workspace: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 5) {
                         ForEach(library.folders, id: \.self) { folder in
-                            let parts = folder.lastPathComponent.components(separatedBy: " · ")
-                            Button { library.select(folder) } label: {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(parts.dropLast(2).joined(separator: " · ")).lineLimit(2)
-                                    Text(parts.dropLast().last ?? "").font(.caption).foregroundStyle(.secondary)
-                                }.padding(9).frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(folder == library.current ? Color.accentColor.opacity(0.15) : Color.clear,
-                                                in: RoundedRectangle(cornerRadius: 8))
-                            }.buttonStyle(.plain)
+                            RecordRow(library: library, folder: folder)
                         }
                     }
                 }
@@ -461,7 +603,7 @@ struct Workspace: View {
                 if let item = library.meeting, let current = library.current {
                     HStack {
                         VStack(alignment: .leading, spacing: 5) {
-                            Text(item.title).font(.title2.bold()).lineLimit(2)
+                            Text(library.title(for: current)).font(.title2.bold()).lineLimit(2)
                             Text("\(timecode(item.duration))　·　\(item.speakers.count) 位发言人").foregroundStyle(.secondary)
                         }
                         Spacer()
