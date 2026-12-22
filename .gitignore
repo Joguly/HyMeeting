@@ -1,5 +1,5 @@
 # Only reviewed application sources and build inputs belong here.
-# Recordings, transcripts, speaker labels, model weights, logs, caches,
+# Voiceprints, recordings, transcripts, speaker labels, models, logs, caches,
 # local settings, build products and new files are ignored by default.
 *
 !/.gitignore
@@ -20,3 +20,4 @@
 !/程序/许可证/FluidAudio.txt
 !/程序/许可证/fastcluster-LICENSE.md
 !/程序/许可证/vbx-LICENSE.md
+!/程序/Voiceprints.swift

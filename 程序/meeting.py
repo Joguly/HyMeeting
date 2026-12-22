@@ -188,6 +188,7 @@ def transcribe(source, dest, count):
         (output / "原文.txt").write_text(text + "\n")
         (output / "逐字稿.txt").write_text(format_transcript(data))
         output.rename(folder)
+        report("CREATED")
         return folder
 
 

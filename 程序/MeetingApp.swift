@@ -19,6 +19,18 @@ struct Meeting: Decodable {
     let title: String
     let duration: Double
     let segments: [Utterance]
+    let turns: [SpeakerTurn]?
+    let audio_sha256: String?
+
+    func voiceSource(in folder: URL) -> VoiceSource {
+        let speech = turns ?? segments.filter { !$0.overlap }.map {
+            SpeakerTurn(speaker: $0.speaker, start: $0.start, end: $0.end)
+        }
+        return VoiceSource(audio: folder.appendingPathComponent("回听.m4a"),
+                           digest: audio_sha256 ?? String(folder.lastPathComponent.suffix(10)),
+                           turns: speech, speakers: speakers)
+    }
+
     var speakers: [String] { Array(Set(segments.map(\.speaker))).filter { $0 != "待确认" }.sorted() }
 }
 
@@ -40,6 +52,12 @@ final class Library: NSObject, ObservableObject, @preconcurrency AVAudioRecorder
     @Published var count = 0
     @Published var draft = [String: String]()
     @Published var showNames = false
+    @Published var showVoiceBank = false
+    @Published var automatic = Set<String>()
+    let voiceBank = VoiceBank(
+        directory: URL.applicationSupportDirectory.appendingPathComponent("HyMeeting/Voiceprints", isDirectory: true),
+        models: root.appendingPathComponent("models/community-1", isDirectory: true))
+
     @Published var playing: Int?
     private var player: AVAudioPlayer?
     private var stopTask: Task<Void, Never>?
@@ -249,6 +267,7 @@ final class Library: NSObject, ObservableObject, @preconcurrency AVAudioRecorder
                 current = nil
                 meeting = nil
                 names = [:]
+                automatic = []
                 draft = [:]
                 if !folders.isEmpty { select(folders[min(index, folders.count - 1)]) }
             }
@@ -262,6 +281,8 @@ final class Library: NSObject, ObservableObject, @preconcurrency AVAudioRecorder
             let item = try json.decode(Meeting.self, from: Data(contentsOf: folder.appendingPathComponent("会议.json")))
             let saved = try json.decode([String: String].self, from: Data(contentsOf: folder.appendingPathComponent("姓名.json")))
             names = saved
+            let flags = folder.appendingPathComponent("自动识别.json")
+            automatic = (try? json.decode(Set<String>.self, from: Data(contentsOf: flags))) ?? []
             current = folder
             meeting = item
             player = nil
@@ -298,28 +319,60 @@ final class Library: NSObject, ObservableObject, @preconcurrency AVAudioRecorder
         return names[key] ?? "发言人 " + key
     }
 
-    func save(_ proposed: [String: String]) {
-        guard let current, let meeting else { return }
-        let clean = proposed.mapValues { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.value.isEmpty }
-        let lines = meeting.segments.map { row in
+    private func writeNames(_ clean: [String: String], in folder: URL, meeting item: Meeting,
+                            inferred: Set<String>) throws {
+        let lines = item.segments.map { row in
             let who = clean[row.speaker] ?? (row.speaker == "待确认" ? "待确认" : "发言人 " + row.speaker)
+            let origin = inferred.contains(row.speaker) ? "（自动识别）" : ""
             let flag = row.overlap ? "（重叠，建议回听）" : ""
-            return "[\(timecode(row.start))] \(who)\(flag)　\(row.text.trimmingCharacters(in: .whitespacesAndNewlines))"
+            return "[\(timecode(row.start))] \(who)\(origin)\(flag)　\(row.text.trimmingCharacters(in: .whitespacesAndNewlines))"
         }
+        let named = folder.appendingPathComponent("署名逐字稿.txt")
+        let mapping = folder.appendingPathComponent("姓名.json")
+        let flags = folder.appendingPathComponent("自动识别.json")
+        let previous = try Data(contentsOf: mapping)
+        let previousFlags = try? Data(contentsOf: flags)
+        try JSONEncoder().encode(clean).write(to: mapping, options: .atomic)
         do {
-            let named = current.appendingPathComponent("署名逐字稿.txt")
-            let mapping = current.appendingPathComponent("姓名.json")
-            let previous = try Data(contentsOf: mapping)
-            let encoded = try JSONEncoder().encode(clean)
-            try encoded.write(to: mapping, options: .atomic)
-            do {
-                try (lines.joined(separator: "\n\n") + "\n").write(to: named, atomically: true, encoding: .utf8)
-            } catch {
-                try previous.write(to: mapping, options: .atomic)
-                throw error
+            try JSONEncoder().encode(inferred).write(to: flags, options: .atomic)
+            try (lines.joined(separator: "\n\n") + "\n").write(to: named, atomically: true, encoding: .utf8)
+        } catch {
+            try previous.write(to: mapping, options: .atomic)
+            try (previousFlags ?? Data("[]".utf8)).write(to: flags, options: .atomic)
+            throw error
+        }
+    }
+
+    func saveNames(enrolling requested: Set<String>) async throws -> String? {
+        guard let current, let meeting else { throw RecordError.missing }
+        try validateRecord(current)
+        let clean = draft.mapValues { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.value.isEmpty }
+        try writeNames(clean, in: current, meeting: meeting, inferred: [])
+        names = clean
+        automatic = []
+        let chosen = clean.filter { requested.contains($0.key) }
+        guard !chosen.isEmpty else { return nil }
+        do {
+            let skipped = try await voiceBank.enroll(meeting.voiceSource(in: current), names: chosen)
+            if !skipped.isEmpty {
+                let labels = skipped.map { "发言人 " + $0 }.joined(separator: "、")
+                return "本场姓名已保存。\(labels) 的独立发言不足 4 秒或音量过低，未录入声纹。可换一场发言更多的会议补录。"
             }
-            names = clean
-        } catch { self.error = "保存姓名失败。\(error.localizedDescription)" }
+            return nil
+        } catch { return "本场姓名已保存，声纹未录入。\(error.localizedDescription)" }
+    }
+
+    // Called only for a newly published result. Reopening or re-importing never changes labels.
+    func matchVoices(in folder: URL) async throws {
+        guard try await !voiceBank.list().isEmpty else { return }
+        let item = try JSONDecoder().decode(Meeting.self, from: Data(contentsOf: folder.appendingPathComponent("会议.json")))
+        let matches = try await voiceBank.recognize(item.voiceSource(in: folder))
+        guard !matches.isEmpty else { return }
+        let previous = try JSONDecoder().decode([String: String].self,
+            from: Data(contentsOf: folder.appendingPathComponent("姓名.json")))
+        guard previous.isEmpty, !FileManager.default.fileExists(atPath: folder.appendingPathComponent("署名逐字稿.txt").path)
+            else { return }
+        try writeNames(matches, in: folder, meeting: item, inferred: Set(matches.keys))
     }
 
     func choose() {
@@ -360,9 +413,12 @@ final class Library: NSObject, ObservableObject, @preconcurrency AVAudioRecorder
                     process.standardError = pipe
                     try process.run()
                     var folder: URL?
+                    var created = false
                     var detail = ""
                     for try await line in pipe.fileHandleForReading.bytes.lines {
-                        if line.hasPrefix("RESULT ") {
+                        if line == "CREATED" {
+                            created = true
+                        } else if line.hasPrefix("RESULT ") {
                             folder = URL(fileURLWithPath: String(line.dropFirst(7)), isDirectory: true)
                         } else {
                             detail = line
@@ -371,6 +427,11 @@ final class Library: NSObject, ObservableObject, @preconcurrency AVAudioRecorder
                     }
                     process.waitUntilExit()
                     if process.terminationStatus == 0, let folder {
+                        if created {
+                            status = prefix + "匹配本机声纹"
+                            do { try await matchVoices(in: folder) }
+                            catch { failures.append(file.lastPathComponent + "　转写已完成，声纹识别失败。\(error.localizedDescription)") }
+                        }
                         refresh()
                         select(folders.first { $0.path == folder.path } ?? folder)
                     } else {
@@ -386,28 +447,115 @@ final class Library: NSObject, ObservableObject, @preconcurrency AVAudioRecorder
 struct NamesView: View {
     @ObservedObject var library: Library
     @Environment(\.dismiss) var dismiss
+    @ViewState private var enrollment = Set<String>()
+    @ViewState private var saving = false
+    @ViewState private var failure = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("标注本场发言人").font(.title2.bold())
-            Text("留空会保留字母编号。姓名只在本场生效，保存时会生成署名逐字稿。").foregroundStyle(.secondary)
+            Text("留空保留编号。保存会确认本场姓名并更新署名逐字稿。")
+                .foregroundStyle(.secondary)
             ScrollView {
-                Grid(alignment: .leading, verticalSpacing: 12) {
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 12) {
                     ForEach(library.meeting?.speakers ?? [], id: \.self) { key in
                         GridRow {
                             Text("发言人 " + key)
-                            TextField("姓名或称呼", text: Binding(get: { library.draft[key] ?? "" }, set: { library.draft[key] = $0 }))
-                                .textFieldStyle(.roundedBorder)
+                            TextField("姓名或称呼", text: Binding(get: { library.draft[key] ?? "" }, set: {
+                                library.draft[key] = $0
+                                if $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    enrollment.remove(key)
+                                }
+                            })).textFieldStyle(.roundedBorder)
+                            Text(library.automatic.contains(key) ? "自动识别" : "").font(.caption).foregroundStyle(.secondary)
+                            Toggle("存入声纹库", isOn: Binding(get: { enrollment.contains(key) }, set: {
+                                if $0 { enrollment.insert(key) } else { enrollment.remove(key) }
+                            })).toggleStyle(.checkbox)
+                                .disabled((library.draft[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                     }
-                }.padding(3)
+                }.padding(4)
             }.frame(height: CGFloat(min(8, max(2, library.meeting?.speakers.count ?? 0))) * 40)
+            Divider()
+            Text("获得本人同意后再勾选。仅在本机保存声纹，用于新会议自动识别。同名会合并样本，不同人请用不同称呼。")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if !failure.isEmpty { Text(failure).foregroundStyle(.red) }
             HStack {
+                if saving { ProgressView().controlSize(.small); Text("正在保存…") }
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("保存") { library.save(library.draft); dismiss() }.keyboardShortcut(.defaultAction)
+                Button(enrollment.isEmpty ? "保存" : "保存并录入声纹") {
+                    saving = true
+                    Task {
+                        do {
+                            let notice = try await library.saveNames(enrolling: enrollment)
+                            dismiss()
+                            if let notice { library.error = notice }
+                        } catch { failure = error.localizedDescription }
+                        saving = false
+                    }
+                }.keyboardShortcut(.defaultAction)
             }
-        }.padding(24).frame(width: 450)
+        }.padding(24).frame(width: 550).disabled(saving).interactiveDismissDisabled(saving)
+    }
+}
+
+struct VoiceBankView: View {
+    let bank: VoiceBank
+    @Environment(\.dismiss) private var dismiss
+    @ViewState private var profiles = [VoiceProfile]()
+    @ViewState private var removing: VoiceProfile?
+    @ViewState private var failure = ""
+    @ViewState private var loading = true
+
+    private func reload() async {
+        do { profiles = try await bank.list() }
+        catch { failure = error.localizedDescription }
+        loading = false
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("本机声纹库", systemImage: "waveform").font(.title2.bold())
+            Text("新会议转写完成后自动匹配。请核对「自动识别」的姓名，有误可在「标注姓名」里修改。")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if !failure.isEmpty { Text(failure).foregroundStyle(.red) }
+            if loading {
+                ProgressView().frame(maxWidth: .infinity)
+            } else if profiles.isEmpty && failure.isEmpty {
+                ContentUnavailableView("还没有声纹", systemImage: "person.wave.2",
+                    description: Text("在任一会议中点「标注姓名」，输入姓名后勾选「存入声纹库」。"))
+                    .frame(height: 170)
+            } else {
+                List(profiles) { profile in
+                    HStack {
+                        Text(profile.name).lineLimit(1)
+                        Spacer()
+                        Text("\(profile.count) 份样本").foregroundStyle(.secondary)
+                        Button("删除", role: .destructive) { removing = profile }
+                            .buttonStyle(.bordered)
+                    }.padding(.vertical, 3)
+                }.frame(height: 220)
+            }
+            HStack {
+                Text("每人最多保留最近 5 份样本。").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("完成") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }.padding(24).frame(width: 460).task { await reload() }
+        .alert("删除「\(removing?.name ?? "")」的声纹？",
+               isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+               presenting: removing) { profile in
+            Button("取消", role: .cancel) {}
+            Button("删除声纹", role: .destructive) {
+                Task {
+                    do { try await bank.delete(profile.name); await reload() }
+                    catch { failure = error.localizedDescription }
+                }
+            }
+        } message: { _ in
+            Text("此人的全部声纹样本将从本机删除，无法撤销。历史会议中的姓名和逐字稿会保留。")
+        }
     }
 }
 
@@ -579,7 +727,13 @@ struct Workspace: View {
                 }.disabled(library.busy || library.capturing)
                 RecordingControls(library: library)
                 Divider()
-                Text("会议记录").foregroundStyle(.secondary)
+                HStack {
+                    Text("会议记录").foregroundStyle(.secondary)
+                    Spacer()
+                    Button { library.showVoiceBank = true } label: {
+                        Label("声纹库", systemImage: "waveform")
+                    }.disabled(!library.canManageRecords)
+                }
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 5) {
                         ForEach(library.folders, id: \.self) { folder in
@@ -622,6 +776,9 @@ struct Workspace: View {
                                                 .monospacedDigit()
                                         }.buttonStyle(.borderless).disabled(library.capturing)
                                         Text(library.name(row.speaker)).fontWeight(.semibold)
+                                        if library.automatic.contains(row.speaker) {
+                                            Text("自动识别").font(.caption).foregroundStyle(.secondary)
+                                        }
                                         if row.overlap { Text("重叠发言 · 建议回听").foregroundStyle(.orange).font(.caption) }
                                     }
                                     Text(row.text).font(.system(size: 16)).lineSpacing(5).textSelection(.enabled)
@@ -636,6 +793,7 @@ struct Workspace: View {
                 }
             }.frame(minWidth: 510, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }.frame(minWidth: 790, minHeight: 510)
+        .sheet(isPresented: $library.showVoiceBank) { VoiceBankView(bank: library.voiceBank) }
         .sheet(isPresented: $library.showNames) { NamesView(library: library) }
         .alert("Hy会议", isPresented: Binding(get: { !library.error.isEmpty }, set: { if !$0 { library.error = "" } })) {
             Button("好") { library.error = "" }

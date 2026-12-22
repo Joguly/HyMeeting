@@ -15,7 +15,7 @@ mkdir -p "$bundle/MacOS" "$bundle/Resources"
 cp Resources/Info.plist "$bundle/"
 cp Resources/Meeting.icns "$bundle/Resources/"
 plutil -lint "$bundle/Info.plist"
-swiftc -parse-as-library -target arm64-apple-macosx14.0 -O 程序/MeetingApp.swift \
+swiftc -parse-as-library -target arm64-apple-macosx14.0 -O 程序/MeetingApp.swift 程序/Voiceprints.swift \
     -o "$bundle/MacOS/MeetingTranscriber"
 codesign --force --sign - "$stage/$app"
 codesign --verify --strict --deep "$stage/$app"
